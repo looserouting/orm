@@ -11,7 +11,8 @@ class Column
         public ?string $name = null,
         public ?string $type = null,
         public bool $unique = false,
-        public bool $nullable = true,
+        public ?bool $nullable = null,
+        public ?bool $autoIncrement = null,
     ) {
     }
 }

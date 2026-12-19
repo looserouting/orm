@@ -2,9 +2,11 @@
 namespace Orm\Migration;
 
 use ReflectionClass;
-use ReflectionProperty;
-use Orm\Attribute\Id;
+use ReflectionNamedType;
+use ReflectionUnionType;
 use Orm\Attribute\Column;
+use Orm\Entity\BaseEntity;
+use Orm\Entity\EntityMetadata;
 
 class EntitySchemaExtractor
 {
@@ -22,34 +24,38 @@ class EntitySchemaExtractor
         $schema = [];
         foreach ($this->findEntityClasses() as $className) {
             $reflection = new ReflectionClass($className);
-            if ($reflection->isAbstract()) continue;
+            if ($reflection->isAbstract() || !$reflection->isSubclassOf(BaseEntity::class)) {
+                continue;
+            }
 
             $tableName = $this->classToTableName($reflection->getShortName());
             $columns = [];
-            
-            foreach ($reflection->getProperties() as $property) {
-                // Skip internal ORM properties if any (not expected here but safe)
-                if ($property->getDeclaringClass()->getName() === 'Orm\Entity\BaseEntity') {
-                    continue;
-                }
+            $primaryKeyProperty = EntityMetadata::getPrimaryKeyProperty($className);
 
+            foreach (EntityMetadata::getMappedProperties($className) as $property) {
                 $type = $property->getType();
-                $name = $property->getName();
-                
+                $name = EntityMetadata::getColumnName($property);
+
                 $colDef = [
-                    'type' => $type ? $type->getName() : 'string',
+                    'type' => $this->toPhpTypeName($type),
                     'nullable' => $type ? $type->allowsNull() : true,
                     'primary' => false,
                     'unique' => false,
                     'auto_increment' => false,
                 ];
 
-                // Check for Id attribute
-                if ($property->getAttributes(Id::class)) {
+                if ($primaryKeyProperty !== null && $primaryKeyProperty->getName() === $property->getName()) {
                     $colDef['primary'] = true;
-                    if ($colDef['type'] === 'int') {
+                    if (EntityMetadata::isAutoIncrementPrimaryKey($property)) {
                         $colDef['auto_increment'] = true;
                         $colDef['nullable'] = false;
+                    }
+                }
+
+                if (!$colDef['primary'] && $property->hasDefaultValue()) {
+                    $default = $property->getDefaultValue();
+                    if ($default === null || is_scalar($default)) {
+                        $colDef['default'] = $default;
                     }
                 }
 
@@ -57,16 +63,15 @@ class EntitySchemaExtractor
                 $colAttr = $property->getAttributes(Column::class);
                 if (!empty($colAttr)) {
                     $col = $colAttr[0]->newInstance();
-                    if ($col->name) {
-                        $name = $col->name;
-                    }
                     if ($col->type) {
                         $colDef['type'] = $col->type;
                     }
                     if ($col->unique) {
                         $colDef['unique'] = true;
                     }
-                    $colDef['nullable'] = $col->nullable;
+                    if ($col->nullable !== null) {
+                        $colDef['nullable'] = $col->nullable;
+                    }
                 }
 
                 $columns[$name] = $colDef;
@@ -79,11 +84,34 @@ class EntitySchemaExtractor
         return $schema;
     }
 
+    private function toPhpTypeName(?\ReflectionType $type): string
+    {
+        if ($type === null) {
+            return 'string';
+        }
+        if ($type instanceof ReflectionNamedType) {
+            return $type->getName();
+        }
+        if ($type instanceof ReflectionUnionType) {
+            $names = [];
+            foreach ($type->getTypes() as $inner) {
+                if ($inner instanceof ReflectionNamedType && $inner->getName() !== 'null') {
+                    $names[] = $inner->getName();
+                }
+            }
+            if (count($names) === 1) {
+                return $names[0];
+            }
+            return 'mixed';
+        }
+        return 'mixed';
+    }
+
     private function findEntityClasses(): array
     {
         $classes = [];
         if (!is_dir($this->entityPath)) return [];
-        
+
         $rii = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($this->entityPath));
         foreach ($rii as $file) {
             if ($file->isFile() && $file->getExtension() === 'php') {

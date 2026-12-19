@@ -35,28 +35,32 @@ class SchemaComparator
 
         // Gemeinsame Tabellen: Spalten vergleichen
         foreach (array_intersect($oldTables, $newTables) as $table) {
-            $oldCols = array_keys($oldSchema[$table]['columns']);
-            $newCols = array_keys($newSchema[$table]['columns']);
+            $oldColumns = $oldSchema[$table]['columns'];
+            $newColumns = $newSchema[$table]['columns'];
+            $oldCols = array_keys($oldColumns);
+            $newCols = array_keys($newColumns);
+            $upState = ['old_columns' => $oldColumns, 'new_columns' => $newColumns];
+            $downState = ['old_columns' => $newColumns, 'new_columns' => $oldColumns];
 
             // Neue Spalten
             foreach (array_diff($newCols, $oldCols) as $col) {
-                $up[] = ['action' => 'add_column', 'table' => $table, 'column' => $col, 'definition' => $newSchema[$table]['columns'][$col]];
-                $down[] = ['action' => 'drop_column', 'table' => $table, 'column' => $col];
+                $up[] = ['action' => 'add_column', 'table' => $table, 'column' => $col, 'definition' => $newColumns[$col]] + $upState;
+                $down[] = ['action' => 'drop_column', 'table' => $table, 'column' => $col] + $downState;
             }
 
             // Entfernte Spalten
             foreach (array_diff($oldCols, $newCols) as $col) {
-                $up[] = ['action' => 'drop_column', 'table' => $table, 'column' => $col];
-                $down[] = ['action' => 'add_column', 'table' => $table, 'column' => $col, 'definition' => $oldSchema[$table]['columns'][$col]];
+                $up[] = ['action' => 'drop_column', 'table' => $table, 'column' => $col] + $upState;
+                $down[] = ['action' => 'add_column', 'table' => $table, 'column' => $col, 'definition' => $oldColumns[$col]] + $downState;
             }
 
             // Geänderte Spalten (nur Typ/Nullable, keine Constraints)
             foreach (array_intersect($oldCols, $newCols) as $col) {
-                $oldDef = $oldSchema[$table]['columns'][$col];
-                $newDef = $newSchema[$table]['columns'][$col];
+                $oldDef = $oldColumns[$col];
+                $newDef = $newColumns[$col];
                 if ($oldDef != $newDef) {
-                    $up[] = ['action' => 'modify_column', 'table' => $table, 'column' => $col, 'definition' => $newDef];
-                    $down[] = ['action' => 'modify_column', 'table' => $table, 'column' => $col, 'definition' => $oldDef];
+                    $up[] = ['action' => 'modify_column', 'table' => $table, 'column' => $col, 'definition' => $newDef] + $upState;
+                    $down[] = ['action' => 'modify_column', 'table' => $table, 'column' => $col, 'definition' => $oldDef] + $downState;
                 }
             }
         }

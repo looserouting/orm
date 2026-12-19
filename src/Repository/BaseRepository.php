@@ -2,12 +2,14 @@
 namespace Orm\Repository;
 
 use PDO;
+use PDOStatement;
 use Orm\Entity\BaseEntity;
+use Orm\Entity\EntityMetadata;
 use Orm\Collection\EntityCollection;
-use Orm\Attribute\Id;
-use Orm\Attribute\Column;
 use ReflectionClass;
 use ReflectionProperty;
+use InvalidArgumentException;
+use RuntimeException;
 
 abstract class BaseRepository
 {
@@ -19,6 +21,9 @@ abstract class BaseRepository
     {
         $this->pdo = $pdo;
         $this->entityClass = $this->resolveEntityClass();
+        if (!class_exists($this->entityClass) || !is_subclass_of($this->entityClass, BaseEntity::class)) {
+            throw new RuntimeException("Entity class `{$this->entityClass}` does not exist or does not extend " . BaseEntity::class . '.');
+        }
         $this->tableName = $this->resolveTableName();
     }
 
@@ -39,55 +44,159 @@ abstract class BaseRepository
         return $table . 's';
     }
 
+    protected function getPrimaryKeyProperty(): ?ReflectionProperty
+    {
+        return EntityMetadata::getPrimaryKeyProperty($this->entityClass);
+    }
+
     protected function getPrimaryKeyName(): string
     {
-        $reflection = new ReflectionClass($this->entityClass);
-        foreach ($reflection->getProperties() as $prop) {
-            if ($prop->getAttributes(Id::class)) {
-                return $prop->getName();
-            }
+        $prop = $this->getPrimaryKeyProperty();
+        return $prop !== null ? $prop->getName() : 'id';
+    }
+
+    protected function getPrimaryKeyColumn(): string
+    {
+        $prop = $this->getPrimaryKeyProperty();
+        if ($prop === null) {
+            return 'id';
         }
-        return 'id'; // Default
+        return EntityMetadata::getColumnName($prop);
+    }
+
+    private function isAutoIncrementPrimaryKey(?ReflectionProperty $prop): bool
+    {
+        return EntityMetadata::isAutoIncrementPrimaryKey($prop);
+    }
+
+    private function castPrimaryKeyValue(ReflectionProperty $prop, string|int $id): mixed
+    {
+        $typeName = EntityMetadata::getNamedTypeName($prop->getType());
+        return match ($typeName) {
+            'int' => (int)$id,
+            'string' => (string)$id,
+            default => $id,
+        };
+    }
+
+    private function bindValue(PDOStatement $stmt, int $position, mixed $value): void
+    {
+        $type = match (true) {
+            $value === null => PDO::PARAM_NULL,
+            is_bool($value) => PDO::PARAM_BOOL,
+            is_int($value) => PDO::PARAM_INT,
+            default => PDO::PARAM_STR,
+        };
+        $stmt->bindValue($position, $value, $type);
+    }
+
+    private function quoteIdentifier(string $identifier): string
+    {
+        return '`' . str_replace('`', '``', $identifier) . '`';
+    }
+
+    protected function getEntityColumnMap(): array
+    {
+        $map = [];
+        foreach (EntityMetadata::getMappedProperties($this->entityClass) as $prop) {
+            $map[$prop->getName()] = EntityMetadata::getColumnName($prop);
+        }
+        return $map;
+    }
+
+    private function resolveColumnForQuery(string $propertyOrColumn): string
+    {
+        $map = $this->getEntityColumnMap();
+        if (isset($map[$propertyOrColumn])) {
+            return $map[$propertyOrColumn];
+        }
+        if (in_array($propertyOrColumn, $map, true)) {
+            return $propertyOrColumn;
+        }
+        throw new InvalidArgumentException("Unknown property or column `{$propertyOrColumn}` for {$this->entityClass}.");
+    }
+
+    private function hydrate(array $row): BaseEntity
+    {
+        $entity = new $this->entityClass();
+        $entity->fromArray($row);
+        return $entity;
     }
 
     public function create(BaseEntity $entity): void
     {
-        $data = $entity->toArray();
-        $pk = $this->getPrimaryKeyName();
-        unset($data[$pk]);
+        $data = $entity->toPersistenceArray();
+        $pkProperty = $this->getPrimaryKeyProperty();
+        $pkColumn = $this->getPrimaryKeyColumn();
+        $autoIncrement = $this->isAutoIncrementPrimaryKey($pkProperty);
+        $hasExplicitPk = false;
+
+        if ($autoIncrement) {
+            if ($pkProperty !== null && $this->hasExplicitPrimaryKeyValue($pkProperty, $pkColumn, $data)) {
+                $hasExplicitPk = true;
+            } else {
+                unset($data[$pkColumn]);
+            }
+        }
+
+        if ($data === []) {
+            throw new InvalidArgumentException('Entity has no data to insert.');
+        }
 
         $columns = array_keys($data);
-        $placeholders = array_map(fn($col) => ':' . $col, $columns);
+        $quotedColumns = array_map(fn($col) => $this->quoteIdentifier($col), $columns);
+        $placeholders = array_fill(0, count($columns), '?');
 
         $sql = sprintf(
-            "INSERT INTO %s (%s) VALUES (%s)",
-            $this->tableName,
-            implode(', ', $columns),
+            'INSERT INTO %s (%s) VALUES (%s)',
+            $this->quoteIdentifier($this->tableName),
+            implode(', ', $quotedColumns),
             implode(', ', $placeholders)
         );
 
         $stmt = $this->pdo->prepare($sql);
-        foreach ($data as $col => $val) {
-            $stmt->bindValue(':' . $col, $val);
+        $position = 1;
+        foreach ($data as $value) {
+            $this->bindValue($stmt, $position++, $value);
         }
         $stmt->execute();
 
-        $id = $this->pdo->lastInsertId();
-        
-        $reflection = new ReflectionClass($entity);
-        if ($reflection->hasProperty($pk)) {
-            $prop = $reflection->getProperty($pk);
-            $prop->setAccessible(true);
-            $prop->setValue($entity, (int)$id);
+        if ($pkProperty !== null && !$hasExplicitPk && ($autoIncrement || !$pkProperty->isInitialized($entity))) {
+            $id = $this->pdo->lastInsertId();
+            if ($id !== false && $id !== '') {
+                $pkProperty->setValue($entity, $this->castPrimaryKeyValue($pkProperty, $id));
+            }
         }
+    }
+
+    private function hasExplicitPrimaryKeyValue(
+        ReflectionProperty $property,
+        string $pkColumn,
+        array $data
+    ): bool {
+        if (!array_key_exists($pkColumn, $data)) {
+            return false;
+        }
+        $value = $data[$pkColumn];
+        if ($value === null || $value === 0 || $value === '0' || $value === '') {
+            return false;
+        }
+        if ($property->hasDefaultValue() && $value === $property->getDefaultValue()) {
+            return false;
+        }
+        return true;
     }
 
     public function findById(mixed $id): ?BaseEntity
     {
-        $pk = $this->getPrimaryKeyName();
-        $sql = sprintf("SELECT * FROM %s WHERE %s = :id", $this->tableName, $pk);
+        $pk = $this->getPrimaryKeyColumn();
+        $sql = sprintf(
+            'SELECT * FROM %s WHERE %s = ?',
+            $this->quoteIdentifier($this->tableName),
+            $this->quoteIdentifier($pk)
+        );
         $stmt = $this->pdo->prepare($sql);
-        $stmt->bindValue(':id', $id);
+        $this->bindValue($stmt, 1, $id);
         $stmt->execute();
         $data = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -95,77 +204,100 @@ abstract class BaseRepository
             return null;
         }
 
-        $entity = new $this->entityClass();
-        $entity->fromArray($data);
-        return $entity;
+        return $this->hydrate($data);
     }
 
     public function update(BaseEntity $entity): void
     {
-        $data = $entity->toArray();
-        $pk = $this->getPrimaryKeyName();
-        
-        if (!isset($data[$pk])) {
-            throw new \InvalidArgumentException("Entity must have a primary key ($pk) for update.");
+        $data = $entity->toPersistenceArray();
+        $pk = $this->getPrimaryKeyColumn();
+
+        if (!array_key_exists($pk, $data) || $data[$pk] === null) {
+            throw new InvalidArgumentException("Entity must have a primary key ($pk) for update.");
         }
         $id = $data[$pk];
         unset($data[$pk]);
 
+        if ($data === []) {
+            throw new InvalidArgumentException('Entity has no fields to update.');
+        }
+
         $set = [];
-        foreach ($data as $col => $val) {
-            $set[] = "$col = :$col";
+        foreach (array_keys($data) as $col) {
+            $set[] = $this->quoteIdentifier($col) . ' = ?';
         }
 
         $sql = sprintf(
-            "UPDATE %s SET %s WHERE %s = :id",
-            $this->tableName,
+            'UPDATE %s SET %s WHERE %s = ?',
+            $this->quoteIdentifier($this->tableName),
             implode(', ', $set),
-            $pk
+            $this->quoteIdentifier($pk)
         );
 
         $stmt = $this->pdo->prepare($sql);
-        foreach ($data as $col => $val) {
-            $stmt->bindValue(':' . $col, $val);
+        $position = 1;
+        foreach ($data as $value) {
+            $this->bindValue($stmt, $position++, $value);
         }
-        $stmt->bindValue(':id', $id);
+        $this->bindValue($stmt, $position, $id);
         $stmt->execute();
     }
 
     public function delete(mixed $id): void
     {
-        $pk = $this->getPrimaryKeyName();
-        $sql = sprintf("DELETE FROM %s WHERE %s = :id", $this->tableName, $pk);
+        $pk = $this->getPrimaryKeyColumn();
+        $sql = sprintf(
+            'DELETE FROM %s WHERE %s = ?',
+            $this->quoteIdentifier($this->tableName),
+            $this->quoteIdentifier($pk)
+        );
         $stmt = $this->pdo->prepare($sql);
-        $stmt->bindValue(':id', $id);
+        $this->bindValue($stmt, 1, $id);
         $stmt->execute();
     }
 
-    public function findAll(int $limit = null, int $offset = null): EntityCollection
+    public function findAll(?int $limit = null, ?int $offset = null): EntityCollection
     {
-        $sql = sprintf("SELECT * FROM %s", $this->tableName);
+        if ($offset !== null && $limit === null) {
+            throw new InvalidArgumentException('A limit is required when an offset is provided.');
+        }
+        if ($limit !== null && $limit < 0) {
+            throw new InvalidArgumentException('Limit must not be negative.');
+        }
+        if ($offset !== null && $offset < 0) {
+            throw new InvalidArgumentException('Offset must not be negative.');
+        }
+
+        $sql = sprintf('SELECT * FROM %s', $this->quoteIdentifier($this->tableName));
         if ($limit !== null) {
-            $sql .= " LIMIT " . (int)$limit;
+            $sql .= ' LIMIT ' . $limit;
         }
         if ($offset !== null) {
-            $sql .= " OFFSET " . (int)$offset;
+            $sql .= ' OFFSET ' . $offset;
         }
         $stmt = $this->pdo->query($sql);
+        if ($stmt === false) {
+            throw new RuntimeException('Failed to execute findAll query.');
+        }
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
         $entities = [];
         foreach ($rows as $row) {
-            $entity = new $this->entityClass();
-            $entity->fromArray($row);
-            $entities[] = $entity;
+            $entities[] = $this->hydrate($row);
         }
         return new EntityCollection($entities);
     }
 
-    public function findOneBy(string $property, $value): ?BaseEntity
+    public function findOneBy(string $property, mixed $value): ?BaseEntity
     {
-        $sql = sprintf("SELECT * FROM %s WHERE %s = :value LIMIT 1", $this->tableName, $property);
+        $column = $this->resolveColumnForQuery($property);
+        $sql = sprintf(
+            'SELECT * FROM %s WHERE %s = ? LIMIT 1',
+            $this->quoteIdentifier($this->tableName),
+            $this->quoteIdentifier($column)
+        );
         $stmt = $this->pdo->prepare($sql);
-        $stmt->bindValue(':value', $value);
+        $this->bindValue($stmt, 1, $value);
         $stmt->execute();
         $data = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -173,8 +305,6 @@ abstract class BaseRepository
             return null;
         }
 
-        $entity = new $this->entityClass();
-        $entity->fromArray($data);
-        return $entity;
+        return $this->hydrate($data);
     }
 }

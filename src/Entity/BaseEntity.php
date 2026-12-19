@@ -2,9 +2,8 @@
 namespace Orm\Entity;
 
 use Orm\Attribute\Sensitive;
-use Orm\Attribute\Id;
-use Orm\Attribute\Column;
 use ReflectionClass;
+use ReflectionMethod;
 use ReflectionObject;
 use ReflectionProperty;
 use ReflectionNamedType;
@@ -17,6 +16,7 @@ abstract class BaseEntity implements EntityInterface
     private ?ReflectionClass $reflectionClass = null;
 
     private static array $propertiesCache = [];
+    private static array $columnMapCache = [];
 
     protected function getReflectionClass(): ReflectionClass
     {
@@ -30,6 +30,8 @@ abstract class BaseEntity implements EntityInterface
 
     /**
      * Returns all relevant properties of the entity (including private ones).
+     *
+     * @return ReflectionProperty[]
      */
     protected function getMappedProperties(): array
     {
@@ -38,7 +40,10 @@ abstract class BaseEntity implements EntityInterface
             $refObject = $this->getReflectionObject();
             $props = [];
             foreach ($refObject->getProperties() as $property) {
-                // Skip internal ORM properties
+                // Skip internal ORM properties and static properties
+                if ($property->isStatic()) {
+                    continue;
+                }
                 if ($property->getDeclaringClass()->getName() === self::class) {
                     continue;
                 }
@@ -50,82 +55,93 @@ abstract class BaseEntity implements EntityInterface
     }
 
     /**
-     * Converts the entity to an associative array.
+     * Returns the mapping of entity property names to database column names.
+     *
+     * @return array<string, string>
+     */
+    final public function getColumnMap(): array
+    {
+        $class = static::class;
+        if (!isset(self::$columnMapCache[$class])) {
+            $map = [];
+            foreach ($this->getMappedProperties() as $property) {
+                $map[$property->getName()] = EntityMetadata::getColumnName($property);
+            }
+            self::$columnMapCache[$class] = $map;
+        }
+        return self::$columnMapCache[$class];
+    }
+
+    /**
+     * Converts the entity to an associative array suitable for public serialization.
+     * Sensitive properties are excluded.
      */
     final public function toArray(): array
     {
+        return $this->buildArray(includeSensitive: false);
+    }
+
+    /**
+     * Converts the entity to an associative array including sensitive properties,
+     * keyed by database column name. Intended for persistence, not serialization.
+     */
+    final public function toPersistenceArray(): array
+    {
+        return $this->buildArray(includeSensitive: true);
+    }
+
+    private function buildArray(bool $includeSensitive): array
+    {
         $array = [];
+        $columns = $this->getColumnMap();
         foreach ($this->getMappedProperties() as $property) {
-            if ($property->getAttributes(Sensitive::class)) {
+            if (!$includeSensitive && $property->getAttributes(Sensitive::class)) {
                 continue;
             }
-
-            $property->setAccessible(true);
-            $name = $property->getName();
-            
-            // Check for Column attribute for name override
-            $colAttr = $property->getAttributes(Column::class);
-            if (!empty($colAttr)) {
-                $col = $colAttr[0]->newInstance();
-                if ($col->name) {
-                    $name = $col->name;
-                }
+            if (!$property->isInitialized($this)) {
+                continue;
             }
-
-            $array[$name] = $property->getValue($this);
+            $array[$columns[$property->getName()]] = $property->getValue($this);
         }
         return $array;
     }
 
     /**
-     * Maps an array to the entity properties.
+     * Maps an array (keyed by column name) to the entity properties.
      */
     final public function fromArray(array $data): void
     {
-        $refClass = $this->getReflectionClass();
-        $mappedProps = $this->getMappedProperties();
-        
-        // Create a lookup map for column name -> property
-        $columnMap = [];
-        foreach ($mappedProps as $prop) {
-            $colName = $prop->getName();
-            $colAttr = $prop->getAttributes(Column::class);
-            if (!empty($colAttr)) {
-                $col = $colAttr[0]->newInstance();
-                if ($col->name) {
-                    $colName = $col->name;
-                }
-            }
-            $columnMap[$colName] = $prop;
+        $columnMap = array_flip($this->getColumnMap());
+        $properties = [];
+        foreach ($this->getMappedProperties() as $property) {
+            $properties[$property->getName()] = $property;
         }
 
         foreach ($data as $name => $value) {
-            if (isset($columnMap[$name])) {
-                $property = $columnMap[$name];
-                
-                if ($property->getAttributes(Sensitive::class)) {
+            if (!isset($columnMap[$name])) {
+                continue;
+            }
+
+            $property = $properties[$columnMap[$name]];
+            $type = $property->getType();
+
+            if ($value === null) {
+                if ($type !== null && !$type->allowsNull()) {
+                    throw new InvalidArgumentException("Property `{$property->getName()}` (mapped from `$name`) is not nullable.");
+                }
+            } elseif ($type !== null && !$this->isValidType($type, $value)) {
+                throw new InvalidArgumentException("Property `{$property->getName()}` (mapped from `$name`) expects {$type}, " . gettype($value) . " given.");
+            }
+
+            $setter = 'set' . ucfirst($property->getName());
+            if (method_exists($this, $setter)) {
+                $setterMethod = new ReflectionMethod($this, $setter);
+                if ($setterMethod->isPublic() && !$setterMethod->isStatic()) {
+                    $this->$setter($value);
                     continue;
                 }
-
-                $type = $property->getType();
-                if ($type && !is_null($value)) {
-                    if (!$this->isValidType($type, $value)) {
-                        throw new InvalidArgumentException("Property `{$property->getName()}` (mapped from `$name`) expects {$type}, " . gettype($value) . " given.");
-                    }
-                }
-
-                if (is_string($value)) {
-                    $value = trim($value);
-                }
-
-                $setter = 'set' . ucfirst($property->getName());
-                if (method_exists($this, $setter)) {
-                    $this->$setter($value);
-                } else {
-                    $property->setAccessible(true);
-                    $property->setValue($this, $value);
-                }
             }
+            $property->setValue($this, $value);
         }
     }
 
@@ -145,7 +161,7 @@ abstract class BaseEntity implements EntityInterface
                 return match ($typeName) {
                     'int' => is_int($value) || (is_string($value) && is_numeric($value) && (int)$value == $value),
                     'string' => is_string($value),
-                    'float' => is_float($value) || (is_string($value) && is_numeric($value)),
+                    'float' => is_float($value) || is_int($value) || (is_string($value) && is_numeric($value)),
                     'bool' => is_bool($value) || $value === 0 || $value === 1 || $value === '0' || $value === '1',
                     'array' => is_array($value),
                     'null' => is_null($value),
