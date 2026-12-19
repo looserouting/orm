@@ -2,19 +2,24 @@
 
 A lightweight Object-Relational Mapper (ORM) for PHP 8.1+, focusing on simplicity, naming conventions, and built-in migration support.
 
+## Requirements
+
+- PHP 8.1 or newer with `PDO`
+- SQLite or MySQL/MariaDB (`pdo_sqlite` / `pdo_mysql`)
+
 ## Core Features
 
 - **Reflection-based Mapping**: Automatic property-to-column mapping.
 - **Support for Private Properties**: Clean encapsulation with full access for the ORM.
 - **Attribute-based Metadata**: Fine-grained control with `#[Id]`, `#[Column]`, and `#[Sensitive]` (excluded from `toArray()`, still persisted).
-- **Integrated Migrations**: Automatic schema extraction and SQL generation (Up/Down support).
+- **Integrated Migrations**: Automatic schema extraction and SQL generation (Up/Down support for SQLite and MySQL/MariaDB).
 - **Type Validation**: Built-in validation including support for numeric strings from databases.
 
 ## Usage
 
 ### 1. Define your Entity
 
-Entities should extend `BaseEntity`. Use attributes to define your schema.
+Entities extend `BaseEntity`. Use attributes to define your schema.
 
 ```php
 use Orm\Entity\BaseEntity;
@@ -28,13 +33,13 @@ class UserEntity extends BaseEntity
     private int $id;
 
     #[Column(unique: true)]
-    private string $username;
+    private string $username = '';
 
     #[Column(name: 'email_address')]
-    private string $email;
+    private string $email = '';
 
     #[Sensitive]
-    private string $password;
+    private string $password = '';
 
     // Getters and setters are supported but optional for the ORM
     public function getId(): int { return $this->id; }
@@ -42,16 +47,32 @@ class UserEntity extends BaseEntity
 }
 ```
 
-*Note: Table names are derived from the entity class name in snake_case plural form (e.g., `UserEntity` or `User` -> `users`).*
+**Entity requirements and conventions:**
+
+- Entities must extend `Orm\Entity\BaseEntity`.
+- Hydration calls `new $entityClass()` without arguments, so a required constructor with non-optional parameters is not supported.
+- Table names are derived from the class name: the `Entity` suffix is removed, the name is converted to snake_case and an `s` is appended (`UserEntity` / `User` -> `users`). Irregular plurals are not inflected automatically; override `resolveTableName()` in the repository when needed.
+- Property names are used as column names unless `#[Column(name: '...')]` is set. Property names are not automatically converted to snake_case.
+- A single primary key is supported: the property marked with `#[Id]`, or a property named `id` if no `#[Id]` is present.
+- `int` primary keys are treated as auto-increment by default. Use `#[Column(autoIncrement: false)]` or `#[Id(autoIncrement: false)]` for manually assigned integer IDs.
+- Scalar and `null` PHP property default values are included in the extracted schema as SQL defaults.
+
+**Attribute reference:**
+
+| Attribute | Options | Purpose |
+|---|---|---|
+| `#[Id]` | `autoIncrement` (`?bool`) | Marks the primary key property. |
+| `#[Column]` | `name`, `type`, `unique`, `nullable`, `autoIncrement` | Overrides column name/type and constraints. |
+| `#[Sensitive]` | — | Excludes the property from `toArray()`, but still persists/loads it. |
 
 ### 2. Define your Repository
 
-Repositories handle database operations.
+Repositories handle database operations. By convention, `App\Repository\UserRepository` maps to `App\Entity\UserEntity` and table `users`. Override the protected `resolveEntityClass()` and `resolveTableName()` methods if your naming differs.
 
 ```php
 use Orm\Repository\BaseRepository;
 
-class UserRepository extends BaseRepository 
+class UserRepository extends BaseRepository
 {
     // Custom query methods can be added here
 }
@@ -72,9 +93,6 @@ $user->fromArray([
 ]);
 $repo->create($user);
 
-// Entity with a manually assigned integer primary key:
-// use #[Column(autoIncrement: false)] or #[Id(autoIncrement: false)].
-
 // Find
 $foundUser = $repo->findById($user->getId());
 
@@ -89,14 +107,40 @@ $repo->delete($foundUser->getId());
 $allUsers = $repo->findAll(limit: 10, offset: 0); // Returns EntityCollection
 ```
 
+Aliases for manually assigned integer primary keys:
+
+```php
+#[Id]
+#[Column(autoIncrement: false)]
+private int $id;
+// or #[Id(autoIncrement: false)]
+```
+
 ### Serialization and Sensitive Fields
 
 - `toArray()` excludes properties marked `#[Sensitive]` and is intended for output/serialization.
 - `fromArray()` maps all provided columns, including sensitive ones. Filter untrusted input before calling it.
 - Repositories use `toPersistenceArray()` internally, so sensitive fields are still persisted and loaded.
+- A public `setX()` method is called for a property when present; non-public setters are ignored in favor of direct property hydration.
 - `findOneBy()` accepts either a property name or its mapped column name and rejects unknown identifiers.
 
-### 4. Migration System
+### 4. Transactions
+
+```php
+use Orm\Transaction\TransactionManager;
+
+$transactions = new TransactionManager($pdo);
+$result = $transactions->run(function (PDO $pdo): mixed {
+    // perform queries
+    return 'done';
+});
+```
+
+- `run()` commits on success and rolls back on exception, then rethrows the original exception.
+- If a transaction is already active, `run()` throws a `RuntimeException` without touching the outer transaction.
+- Nested transactions/savepoints are not supported. The callback must not close the transaction itself.
+
+### 5. Migration System
 
 The ORM can automatically manage your database schema. SQL generation supports SQLite and MySQL/MariaDB, selected automatically from the DSN.
 
@@ -110,7 +154,10 @@ php bin/migrate.php create
 # Run pending migrations (including the initial schema)
 php bin/migrate.php up
 
-# Revert migrations
+# Apply migrations only up to a version
+php bin/migrate.php up --to=20231027_120000
+
+# Revert migrations down to (but not including) a version
 php bin/migrate.php down --to=20231027_120000
 
 # Check status
@@ -138,6 +185,34 @@ Supported environment variables: `ORM_ENTITY_NAMESPACE`, `ORM_ENTITY_PATH`, `ORM
 
 `_last_schema.json` tracks the schema of the last applied migration. Each migration also stores its target schema in `<version>_schema.json`, so you can generate several migrations before applying them.
 
+**Migration limitations to be aware of:**
+
+- SQLite cannot alter/drop columns in place; column changes are applied by rebuilding the affected table and copying common columns.
+- MySQL/MariaDB DDL is not transactional. A failing migration can leave the schema partially changed without being recorded as applied; review generated SQL and keep backups.
+- There is no migration lock for concurrent CLI processes.
+- Renaming a property/table is not detected as a rename; it becomes a drop + add.
+- Adding a non-nullable property without a default to a table that already contains rows will fail. Give the property a default value, make it nullable, or migrate data first.
+- Column renames are not detected; only column/table add/drop, type/nullability/default changes, unique changes, and primary-key changes are handled.
+- Foreign keys and non-unique indexes are not generated.
+
+## Known Limitations
+
+- No relations/joins/eager loading, foreign-key support, or composite primary keys.
+- No built-in value-object/enum/date-time conversion; unknown PHP types map to `TEXT` and type validation is limited to built-in scalar/array/class checks.
+- Table-name pluralization is intentionally simple (appends `s`).
+- `bin/create.php` uses the first PSR-4 mapping in the project `composer.json` and expects a simple entity name.
+- Generated migrations are plain SQL files and snapshots; do not edit snapshot files manually.
+
+## Testing
+
+```bash
+composer test
+# or
+vendor/bin/phpunit
+```
+
+Tests run against SQLite (including in-memory databases) and cover the CLI scripts. MySQL/MariaDB SQL generation is covered by unit tests; an integration test suite against a live MySQL/MariaDB server is not yet included.
+
 ## Recommended Composer Scripts
 
 Add these to your `composer.json` for easier access:
@@ -156,6 +231,10 @@ Add these to your `composer.json` for easier access:
 ```bash
 composer require looserouting/orm
 ```
+
+## Versioning
+
+The package is currently pre-1.0; see [CHANGELOG.md](CHANGELOG.md) for release notes. Public APIs may still change before 1.0.
 
 ## License
 
