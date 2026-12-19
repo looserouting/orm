@@ -189,6 +189,7 @@ Supported environment variables: `ORM_ENTITY_NAMESPACE`, `ORM_ENTITY_PATH`, `ORM
 
 - SQLite cannot alter/drop columns in place; column changes are applied by rebuilding the affected table and copying common columns.
 - MySQL/MariaDB DDL is not transactional. A failing migration can leave the schema partially changed without being recorded as applied; review generated SQL and keep backups.
+- SQLite and MySQL/MariaDB migration files are applied as a whole with `PDO::exec()`. On MariaDB this relies on PDO MySQL multi-statement support, which is enabled by default; if an environment disables `PDO::MYSQL_ATTR_MULTI_STATEMENTS`, multi-statement migration files will fail.
 - There is no migration lock for concurrent CLI processes.
 - Renaming a property/table is not detected as a rename; it becomes a drop + add.
 - Adding a non-nullable property without a default to a table that already contains rows will fail. Give the property a default value, make it nullable, or migrate data first.
@@ -211,7 +212,30 @@ composer test
 vendor/bin/phpunit
 ```
 
-Tests run against SQLite (including in-memory databases) and cover the CLI scripts. MySQL/MariaDB SQL generation is covered by unit tests; an integration test suite against a live MySQL/MariaDB server is not yet included.
+The default suite runs on SQLite (including in-memory databases) and covers entity mapping, repositories, transactions, migration workflows, CLI scripts, and MySQL/MariaDB SQL generation.
+
+### MariaDB integration suite
+
+An env-gated integration suite exercises the full migration and CRUD workflow against a real MariaDB 10.11 server:
+
+```bash
+composer test:integration
+# or
+tests/Integration/run-mariadb.sh
+```
+
+The runner requires local [Podman](https://podman.io/) and a PHP `pdo_mysql` extension. It starts a temporary `mariadb:10.11` container, waits for readiness, exports `ORM_TEST_MYSQL_DSN`, `ORM_TEST_MYSQL_USER`, and `ORM_TEST_MYSQL_PASSWORD`, then runs `phpunit.integration.xml.dist`. The default PHPUnit config excludes `tests/Integration`, so regular test runs stay SQLite-only and fast.
+
+Override container settings with `ORM_MARIADB_IMAGE`, `ORM_MARIADB_CONTAINER`, `ORM_MARIADB_DATABASE`, `ORM_MARIADB_USER`, `ORM_MARIADB_PASSWORD`, and `ORM_MARIADB_ROOT_PASSWORD`; set `ORM_KEEP_MARIADB=1` to keep the container after the run. To point the suite at an existing MariaDB/MySQL server instead, run:
+
+```bash
+ORM_TEST_MYSQL_DSN='mysql:host=127.0.0.1;port=3306;dbname=orm_test;charset=utf8mb4' \
+ORM_TEST_MYSQL_USER=orm \
+ORM_TEST_MYSQL_PASSWORD=orm \
+vendor/bin/phpunit -c phpunit.integration.xml.dist
+```
+
+Without `ORM_TEST_MYSQL_DSN`, all integration tests are skipped. The suite covers `init`/`up`/`down` with a multi-statement initial migration file, custom migration table support, repository CRUD operations, and unique-constraint enforcement. MySQL/MariaDB migration SQL generation is additionally covered by the default SQLite-based unit tests.
 
 ## Recommended Composer Scripts
 

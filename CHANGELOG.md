@@ -19,6 +19,7 @@ Initial release.
 - Entity/repository scaffolding CLI (`bin/create.php`).
 - SQLite table rebuild support for column changes, and MySQL constraint DDL for unique/primary-key changes.
 - Test suite covering entity mapping, repositories, transactions, migrations, and CLI smoke tests.
+- Env-gated MariaDB 10.11 integration suite with a local Podman runner, covering multi-statement initial migrations, rollback, custom migration tables, repository CRUD, and unique constraints.
 
 ### Fixed
 
